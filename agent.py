@@ -37,6 +37,7 @@ DEMO_TASKS = [
     "Write a function that returns the first N Fibonacci numbers and print the first 10.",
     "Implement a simple Caesar cipher. Encode 'hello world' with shift 3 and decode it back.",
     "Generate a 5x5 multiplication table and print it neatly aligned.",
+    "Write a function to check if a string is a palindrome and test it with 5 examples.",
 ]
 
 
@@ -228,9 +229,29 @@ def demo() -> None:
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
+def interactive() -> None:
+    """REPL loop — type tasks one at a time, 'quit' to exit."""
+    banner("LangGraph Code Agent — Interactive Mode", CYAN)
+    print("  Type a coding task and press Enter. Type 'quit' to exit.\n")
+    while True:
+        try:
+            task = input(f"{CYAN}{BOLD}task> {RESET}").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nBye!")
+            break
+        if not task:
+            continue
+        if task.lower() in {"quit", "exit", "q"}:
+            print("Bye!")
+            break
+        run(task)
+
+
 if __name__ == "__main__":
     if "--demo" in sys.argv:
         demo()
+    elif "--interactive" in sys.argv or "-i" in sys.argv:
+        interactive()
     else:
-        task = " ".join(a for a in sys.argv[1:] if a != "--demo") or DEMO_TASKS[0]
+        task = " ".join(a for a in sys.argv[1:] if a not in {"--demo", "--interactive", "-i"}) or DEMO_TASKS[0]
         run(task)
