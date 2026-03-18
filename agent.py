@@ -4,12 +4,18 @@ Simple Code Agent using LangGraph + Claude
 The agent can:
 - Write code based on a prompt
 - Execute the code in a sandboxed subprocess
-- Reflect on errors and retry
+- Reflect on errors and retry (up to MAX_ATTEMPTS times)
+
+Usage:
+    python agent.py "your task"          # single task
+    python agent.py --demo               # run built-in demo suite
 """
 
+import re
 import subprocess
 import sys
 import textwrap
+import time
 from typing import Annotated, TypedDict
 
 import anthropic
@@ -18,6 +24,7 @@ from langgraph.graph.message import add_messages
 
 client = anthropic.Anthropic()
 MODEL = "claude-sonnet-4-6"
+MAX_ATTEMPTS = 3
 
 SYSTEM_PROMPT = """You are a coding assistant. When asked to complete a task:
 1. Write clean, runnable Python code.
@@ -26,8 +33,36 @@ SYSTEM_PROMPT = """You are a coding assistant. When asked to complete a task:
 4. If you see an error from a previous attempt, fix it and try again.
 """
 
+DEMO_TASKS = [
+    "Write a function that returns the first N Fibonacci numbers and print the first 10.",
+    "Implement a simple Caesar cipher. Encode 'hello world' with shift 3 and decode it back.",
+    "Generate a 5x5 multiplication table and print it neatly aligned.",
+]
 
-# ── State ────────────────────────────────────────────────────────────────────
+
+# ── ANSI colours ─────────────────────────────────────────────────────────────
+
+BOLD  = "\033[1m"
+CYAN  = "\033[36m"
+GREEN = "\033[32m"
+RED   = "\033[31m"
+YELLOW = "\033[33m"
+RESET = "\033[0m"
+
+def banner(text: str, colour: str = CYAN) -> None:
+    bar = "─" * 60
+    print(f"\n{colour}{BOLD}{bar}{RESET}")
+    print(f"{colour}{BOLD}  {text}{RESET}")
+    print(f"{colour}{BOLD}{bar}{RESET}")
+
+def step(label: str, colour: str = YELLOW) -> None:
+    print(f"\n{colour}▶ {label}{RESET}")
+
+def info(text: str) -> None:
+    print(f"  {text}")
+
+
+# ── State ─────────────────────────────────────────────────────────────────────
 
 class AgentState(TypedDict):
     messages: Annotated[list, add_messages]
@@ -37,17 +72,16 @@ class AgentState(TypedDict):
     attempts: int
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
+# ── Helpers ───────────────────────────────────────────────────────────────────
 
 def extract_code(text: str) -> str:
     """Pull the first ```python block out of a model response."""
-    import re
     match = re.search(r"```python\s*(.*?)```", text, re.DOTALL)
     return textwrap.dedent(match.group(1)).strip() if match else text.strip()
 
 
 def run_code(code: str) -> tuple[str, str]:
-    """Execute code in a subprocess; return (stdout, stderr)."""
+    """Execute code in a sandboxed subprocess; return (stdout, stderr)."""
     result = subprocess.run(
         [sys.executable, "-c", code],
         capture_output=True,
@@ -57,13 +91,18 @@ def run_code(code: str) -> tuple[str, str]:
     return result.stdout.strip(), result.stderr.strip()
 
 
-# ── Nodes ────────────────────────────────────────────────────────────────────
+# ── Nodes ─────────────────────────────────────────────────────────────────────
 
 def generate(state: AgentState) -> AgentState:
     """Ask Claude to write (or fix) code."""
+    attempt = state.get("attempts", 0) + 1
+    if state.get("error") and state.get("code"):
+        step(f"Attempt {attempt}/{MAX_ATTEMPTS} — asking Claude to fix the error …", RED)
+    else:
+        step(f"Attempt {attempt}/{MAX_ATTEMPTS} — asking Claude to write code …")
+
     messages = [{"role": m.type, "content": m.content} for m in state["messages"]]
 
-    # If there was an error on a previous attempt, append it so Claude can fix
     if state.get("error") and state.get("code"):
         messages.append({
             "role": "user",
@@ -83,29 +122,37 @@ def generate(state: AgentState) -> AgentState:
     reply = response.content[0].text
     code = extract_code(reply)
 
+    info(f"Generated {len(code.splitlines())} lines of code.")
+
     return {
         **state,
         "messages": state["messages"] + [{"role": "assistant", "content": reply}],
         "code": code,
         "error": "",
-        "attempts": state.get("attempts", 0) + 1,
+        "attempts": attempt,
     }
 
 
 def execute(state: AgentState) -> AgentState:
     """Run the generated code and capture results."""
+    step("Executing code …")
     stdout, stderr = run_code(state["code"])
+
+    if stderr:
+        info(f"{RED}Error:{RESET} {stderr.splitlines()[0]}")
+    else:
+        info(f"{GREEN}Success!{RESET}")
+
     return {**state, "output": stdout, "error": stderr}
 
 
 def should_retry(state: AgentState) -> str:
-    """Decide whether to retry (up to 3 attempts) or finish."""
-    if state["error"] and state["attempts"] < 3:
+    if state["error"] and state["attempts"] < MAX_ATTEMPTS:
         return "generate"
     return END
 
 
-# ── Graph ────────────────────────────────────────────────────────────────────
+# ── Graph ─────────────────────────────────────────────────────────────────────
 
 def build_graph() -> StateGraph:
     graph = StateGraph(AgentState)
@@ -114,14 +161,16 @@ def build_graph() -> StateGraph:
 
     graph.add_edge(START, "generate")
     graph.add_edge("generate", "execute")
-    graph.add_conditional_edges("execute", should_retry, {"generate": "generate", END: END})
-
+    graph.add_conditional_edges(
+        "execute", should_retry, {"generate": "generate", END: END}
+    )
     return graph.compile()
 
 
-# ── Entry point ──────────────────────────────────────────────────────────────
+# ── Public API ────────────────────────────────────────────────────────────────
 
-def run(task: str) -> None:
+def run(task: str) -> dict:
+    """Run the agent on a single task and return the final state."""
     app = build_graph()
     initial: AgentState = {
         "messages": [{"role": "user", "content": task}],
@@ -131,24 +180,57 @@ def run(task: str) -> None:
         "attempts": 0,
     }
 
-    print(f"\n{'='*60}")
-    print(f"Task: {task}")
-    print("=" * 60)
-
+    banner(f"Task: {task}")
+    t0 = time.perf_counter()
     final = app.invoke(initial)
+    elapsed = time.perf_counter() - t0
 
-    print(f"\n--- Generated code (attempt {final['attempts']}) ---")
-    print(final["code"])
+    print(f"\n{BOLD}── Generated code ──────────────────────────────────────{RESET}")
+    for line in final["code"].splitlines():
+        print(f"  {line}")
 
     if final["output"]:
-        print(f"\n--- Output ---\n{final['output']}")
-    if final["error"]:
-        print(f"\n--- Error (gave up after {final['attempts']} attempts) ---\n{final['error']}")
+        print(f"\n{GREEN}{BOLD}── Output ──────────────────────────────────────────────{RESET}")
+        for line in final["output"].splitlines():
+            print(f"  {line}")
 
+    if final["error"]:
+        print(f"\n{RED}{BOLD}── Failed after {final['attempts']} attempt(s) ──────────────{RESET}")
+        print(f"  {final['error'].splitlines()[0]}")
+
+    status = f"{GREEN}✓ passed{RESET}" if not final["error"] else f"{RED}✗ failed{RESET}"
+    print(f"\n  {status}  ·  {final['attempts']} attempt(s)  ·  {elapsed:.1f}s")
+
+    return final
+
+
+def demo() -> None:
+    """Run the built-in demo suite."""
+    banner("LangGraph Code Agent — Demo", CYAN)
+    print(f"  Model : {MODEL}")
+    print(f"  Tasks : {len(DEMO_TASKS)}")
+
+    results = []
+    for i, task in enumerate(DEMO_TASKS, 1):
+        print(f"\n\n{'#'*60}")
+        print(f"  Demo {i}/{len(DEMO_TASKS)}")
+        final = run(task)
+        results.append(final)
+
+    # Summary
+    banner("Demo Summary", CYAN)
+    passed = sum(1 for r in results if not r["error"])
+    for i, (task, r) in enumerate(zip(DEMO_TASKS, results), 1):
+        icon = f"{GREEN}✓{RESET}" if not r["error"] else f"{RED}✗{RESET}"
+        print(f"  {icon}  [{i}] {task[:55]}…")
+    print(f"\n  {passed}/{len(results)} tasks passed\n")
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    task = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else (
-        "Write a function that returns the first N Fibonacci numbers "
-        "and print the first 10."
-    )
-    run(task)
+    if "--demo" in sys.argv:
+        demo()
+    else:
+        task = " ".join(a for a in sys.argv[1:] if a != "--demo") or DEMO_TASKS[0]
+        run(task)
