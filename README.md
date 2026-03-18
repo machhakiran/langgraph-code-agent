@@ -29,4 +29,10 @@ python agent.py
 
 # Custom task
 python agent.py "Write a Caesar cipher encoder and test it with 'hello world'"
+
+# Full demo suite (4 built-in tasks)
+python agent.py --demo
+
+# Interactive REPL — enter tasks one at a time
+python agent.py --interactive
 ```
